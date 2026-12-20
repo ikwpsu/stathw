@@ -1,0 +1,320 @@
+---
+title: "Consumer Confidence and Retail Sales"
+author: "Ian Wardle (Student ID: 943189227)"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=0.85in
+    fontsize: 10pt
+    keep-tex: false
+    fig-pos: H
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: analysis
+#| include: false
+# Consumer sentiment and retail sales
+# Run from the project root: Rscript Final_Project_Code.R
+# Base R only; no downloads or additional packages needed.
+options(stringsAsFactors = FALSE)
+dir.create("results", showWarnings = FALSE)
+
+# 1. Read and audit the original series (FRED table observations).
+sentiment_raw <- read.csv("data/raw/UMCSENT.csv", na.strings = c("", ".", "NA"))
+sales_raw <- read.csv("data/raw/RSXFS.csv", na.strings = c("", ".", "NA"))
+stopifnot(all(c("observation_date", "UMCSENT") %in% names(sentiment_raw)),
+          all(c("observation_date", "RSXFS") %in% names(sales_raw)))
+print(dim(sentiment_raw)); str(sentiment_raw)
+print(dim(sales_raw)); str(sales_raw)
+expected <- seq(as.Date("2016-01-01"), as.Date("2026-11-01"), by = "month")
+
+prepare <- function(raw, value_name) {
+  date <- as.Date(raw$observation_date, format = "%Y-%m-%d")
+  value <- as.numeric(raw[[value_name]])
+  stopifnot(!anyNA(date), all(format(date, "%d") == "01"))
+  data.frame(date = date, value = value)
+}
+sentiment <- prepare(sentiment_raw, "UMCSENT")
+sales <- prepare(sales_raw, "RSXFS")
+names(sentiment)[2] <- "sentiment"
+names(sales)[2] <- "sales_millions"
+
+# Counts are calculated before joining; fail rather than silently dropping rows.
+pair <- function(a, b) paste(a, b, sep = " / ")
+audit <- data.frame(
+  Check = c("Rows (sentiment / sales)", "Missing values",
+    "Duplicate dates", "Months missing from planned period",
+    "Dates outside planned period", "Unmatched dates",
+    "Nonpositive or nonfinite nonmissing values"),
+  Result = c(pair(nrow(sentiment), nrow(sales)),
+    pair(sum(is.na(sentiment$sentiment)), sum(is.na(sales$sales_millions))),
+    pair(sum(duplicated(sentiment$date)), sum(duplicated(sales$date))),
+    pair(sum(!expected %in% sentiment$date), sum(!expected %in% sales$date)),
+    pair(sum(!sentiment$date %in% expected), sum(!sales$date %in% expected)),
+    pair(sum(!sentiment$date %in% sales$date), sum(!sales$date %in% sentiment$date)),
+    pair(sum(!is.na(sentiment$sentiment) & (!is.finite(sentiment$sentiment) | sentiment$sentiment <= 0)),
+         sum(!is.na(sales$sales_millions) & (!is.finite(sales$sales_millions) | sales$sales_millions <= 0)))))
+print(audit, row.names = FALSE)
+stopifnot(all(audit$Result[-1] == "0 / 0"))
+joined <- merge(sentiment, sales, by = "date", all = FALSE, sort = TRUE)
+stopifnot(nrow(joined) == length(expected), all(joined$date == expected))
+joined$sales_billions <- joined$sales_millions / 1000
+joined$month_index <- seq_len(nrow(joined)) - 1L
+audit <- rbind(audit, data.frame(Check = c("Joined months", "Excluded months"),
+                                Result = c(nrow(joined), 0)))
+write.csv(audit, "results/data_checks.csv", row.names = FALSE)
+
+# 2. Explore the joined data.
+describe <- function(v) c(Minimum = min(v), Median = median(v),
+                           Mean = mean(v), Maximum = max(v), SD = sd(v))
+descriptive <- rbind("Sentiment (index points)" = describe(joined$sentiment),
+                     "Retail sales ($ billions)" = describe(joined$sales_billions))
+write.csv(descriptive, "results/descriptive_summary.csv")
+correlation <- cor(joined$sentiment, joined$sales_billions)
+
+# 3. Model monthly sales, controlling for a linear time trend.
+fit <- lm(sales_billions ~ sentiment + month_index, data = joined)
+trend_only <- lm(sales_billions ~ month_index, data = joined)
+joined$fitted_sales <- fitted(fit)
+joined$residual <- residuals(fit)
+
+# Newey-West covariance (Bartlett weights; no prewhitening).
+# Four monthly lags, with n/(n-k) finite-sample adjustment.
+# Also calculate a 12-lag sensitivity check.
+nw <- function(model, lag) {
+  X <- model.matrix(model)
+  e <- residuals(model)
+  n <- nrow(X); k <- ncol(X)
+  stopifnot(lag >= 0, lag < n)
+  z <- X * e
+  meat <- crossprod(z)
+  for (j in seq_len(lag)) {
+    g <- crossprod(z[(j + 1):n, , drop = FALSE], z[1:(n-j), , drop = FALSE])
+    meat <- meat + (1 - j/(lag + 1)) * (g + t(g))
+  }
+  bread <- solve(crossprod(X))
+  vcov <- (n/(n-k)) * bread %*% meat %*% bread
+  se <- sqrt(diag(vcov))
+  est <- coef(model)
+  critical <- qt(0.975, df = n-k)
+  data.frame(Term = names(est), Estimate = unname(est), NW_SE = unname(se),
+             Lower_95 = unname(est - critical * se),
+             Upper_95 = unname(est + critical * se),
+             P_value = unname(2 * pt(-abs(est/se), df = n-k)))
+}
+coefficients <- nw(fit, 4)
+sensitivity <- nw(fit, 12)
+metrics <- data.frame(Measure = c("Months", "Pearson correlation", "R-squared",
+                                  "Trend-only R-squared", "RMSE ($ billions)",
+                                  "Residual ACF at lag 1", "Correlation of monthly changes"),
+                      Value = c(nrow(joined), correlation, summary(fit)$r.squared,
+                                summary(trend_only)$r.squared,
+                                sqrt(mean(joined$residual^2)),
+                                as.numeric(acf(joined$residual, lag.max = 1, plot = FALSE)$acf[2]),
+                                cor(diff(joined$sentiment), diff(joined$sales_billions))))
+write.csv(coefficients, "results/model_coefficients.csv", row.names = FALSE)
+write.csv(sensitivity, "results/model_coefficients_lag12.csv", row.names = FALSE)
+write.csv(metrics, "results/model_metrics.csv", row.names = FALSE)
+write.csv(joined, "results/joined_data.csv", row.names = FALSE)
+write.csv(head(joined[order(-abs(joined$residual)), ], 3),
+          "results/largest_residuals.csv", row.names = FALSE)
+print(descriptive); print(coefficients); print(metrics)
+writeLines(capture.output(sessionInfo()), "results/R_session_info.txt")
+
+# 4. Figures for the report.
+teal <- "#176D78"; orange <- "#B65C34"
+start_plot <- function(name, height = 3.4) {
+  png(file.path("results", name), width = 7.2, height = height,
+      units = "in", res = 220)
+  par(mar = c(4.2, 4.8, 1.8, 1), las = 1, family = "sans")
+}
+start_plot("time_series.png", 4.7)
+par(mfrow = c(2,1), mar = c(3.5,4.8,1.3,1))
+plot(joined$date, joined$sentiment, type = "l", lwd = 2, col = teal,
+     xlab = "", ylab = "Sentiment (index)", main = "Consumer sentiment")
+plot(joined$date, joined$sales_billions, type = "l", lwd = 2, col = teal,
+     xlab = "Month", ylab = "Sales ($ billions)", main = "Retail sales")
+dev.off()
+
+start_plot("scatterplot.png", 3.3)
+plot(joined$sentiment, joined$sales_billions, pch = 19, cex = .7, col = teal,
+     xlab = "Consumer sentiment (index points)", ylab = "Retail sales ($ billions)")
+abline(lm(sales_billions ~ sentiment, data = joined), col = orange, lwd = 2)
+dev.off()
+
+# Partial regression plot: removes the linear trend from both variables.
+sentiment_adjusted <- residuals(lm(sentiment ~ month_index, data = joined))
+sales_adjusted <- residuals(trend_only)
+start_plot("adjusted_relationship.png", 3.3)
+plot(sentiment_adjusted, sales_adjusted, pch = 19, cex = .7, col = teal,
+     xlab = "Sentiment after removing trend (points)",
+     ylab = "Sales after trend ($ billions)")
+abline(lm(sales_adjusted ~ sentiment_adjusted), col = orange, lwd = 2)
+dev.off()
+
+start_plot("diagnostics.png", 4.8)
+par(mfrow = c(2,1), mar = c(3.5,4.8,1.7,1))
+plot(joined$date, joined$residual, type = "l", lwd = 1.6, col = teal,
+     xlab = "Month", ylab = "Residual ($ billions)", main = "Residuals over time")
+abline(h = 0, lty = 2, col = "grey50")
+acf(joined$residual, lag.max = 24, main = "Residual autocorrelation", col = teal,
+    xlab = "Lag (months)")
+dev.off()
+```
+
+# Question and data
+
+**Research question:** When people feel more confident about the economy, do stores tend to sell more?
+
+Consumer confidence is useful to marketers because it describes how households feel about the economy and can inform expectations about spending. I expected a positive association: when confidence is higher, consumers may be more willing to make purchases. This project tests for an association, not a causal effect.
+
+## Two external datasets
+
+Both datasets describe the United States at the national level. They are published by different organizations and accessed through FRED, the Federal Reserve Bank of St. Louis.
+
+| Dataset | Publisher | Fields and units |
+|:---|:---|:---|
+| University of Michigan: Consumer Sentiment (UMCSENT) [1] | University of Michigan, Surveys of Consumers | Observation date; sentiment index (1966 Q1 = 100), not seasonally adjusted |
+| Advance Retail Sales: Retail Trade (RSXFS) [2] | U.S. Census Bureau | Observation date; nominal sales in millions of dollars, seasonally adjusted |
+
+The analysis covers January 2016 through November 2026, inclusive. One observation is one calendar month. Both series were available through November 2026 when accessed on December 20, 2026. The retail series includes online retail sales and measures retail trade rather than all consumer spending.
+
+## Variable meaning
+
+The explanatory variable is the sentiment index: higher values indicate more favorable consumer sentiment. The outcome is the dollar value of retail sales, converted from millions to billions for easier interpretation. I use the reported dollar amounts without adjusting for inflation.
+
+A time variable counts months from January 2016 (0) to November 2026 (130). Retail sales can grow over time for reasons that are unrelated to confidence, so the time variable will help distinguish the sentiment association from a general linear trend.
+
+\newpage
+
+# Data wrangling
+
+I obtained the observations from the FRED table-data pages after the CSV download endpoint returned an access-denied error. The two raw CSV files preserve the dates and reported values within the planned period without interpolation or rescaling. Both source extracts contain 131 rows and two columns.
+
+I convert observation dates into date values and the measurements into numeric values. I check that all dates represent the first day of a calendar month and that measurements are positive and finite. Unusually low values, such as the April 2020 sales value, are retained because they represent actual observations rather than demonstrated data errors.
+
+## Matching and audit
+
+I join the two datasets on their observation date, after checking each for duplicate keys, missing months, and dates without matches in the other dataset.
+
+```r
+joined <- merge(sentiment, sales, by = "date",
+                all = FALSE, sort = TRUE)
+joined$sales_billions <- joined$sales_millions / 1000
+joined$month_index <- seq_len(nrow(joined)) - 1L
+```
+
+| Check | Sentiment / sales |
+|:---|---:|
+| Source rows | 131 / 131 |
+| Missing measurements | 0 / 0 |
+| Duplicate dates | 0 / 0 |
+| Missing planned months | 0 / 0 |
+| Dates outside planned period | 0 / 0 |
+| Unmatched dates | 0 / 0 |
+| Nonpositive or nonfinite values | 0 / 0 |
+| Months after join | 131 |
+| Months excluded | 0 |
+
+All 131 months were retained. For an endpoint check, January 2016 has sentiment of 92.0 and sales of $387.324 billion; November 2026 has sentiment of 51.5 and sales of $654.679 billion. The full joined data and audit are available in the results folder.
+
+\newpage
+
+# Exploratory data analysis
+
+| Variable | Min. | Median | Mean | Max. | SD |
+|:---|---:|---:|---:|---:|---:|
+| Sentiment (points) | 44.80 | 76.90 | 77.28 | 101.40 | 17.11 |
+| Retail sales (billions of dollars) | 372.38 | 540.89 | 515.84 | 655.39 | 86.36 |
+
+![Figure 1. Monthly sentiment and retail sales on separate scales.](results/time_series.png){height=2.65in}
+
+Sentiment was relatively high before 2020, declined during and after the pandemic period, and remained low toward the end of the study. Retail sales briefly fell sharply in spring 2020 but generally increased over the full period. The contrasting long-term patterns suggest that a simple comparison of the two levels might confuse sentiment with the passage of time.
+
+![Figure 2. Each point represents one month; the line is the unadjusted linear fit.](results/scatterplot.png){height=2.15in}
+
+The Pearson correlation is **-0.900**. Contrary to my expectation, higher confidence is associated with lower nominal sales in the raw data. The time-series plots motivate controlling for time before interpreting this relationship.
+
+\newpage
+
+# Modeling
+
+I use ordinary least squares regression with monthly retail sales as the outcome and consumer sentiment and month index as the predictors. The linear time term represents a constant background monthly change. The model uses the following equation:
+
+$$
+\text{Sales}_t = \beta_0 + \beta_1\text{Sentiment}_t + \beta_2\text{Month}_t + \varepsilon_t
+$$
+
+```r
+fit <- lm(sales_billions ~ sentiment + month_index,
+          data = joined)
+```
+
+To account for dependence between monthly errors, I use Newey--West standard errors with four monthly lags, Bartlett weights, no prewhitening, and a finite-sample adjustment. The confidence intervals and p-values use a t reference distribution with 128 residual degrees of freedom.
+
+| Predictor | Estimate | NW SE | 95% CI | p-value |
+|:---|---:|---:|:---|---:|
+| Intercept | 489.618 | 41.801 | [406.907, 572.329] | <0.001 |
+| Sentiment | -1.135 | 0.390 | [-1.906, -0.364] | 0.0042 |
+| Month index | 1.753 | 0.158 | [1.439, 2.066] | <0.001 |
+
+**Interpretation:** After controlling for a linear time trend, a 10-point higher sentiment index is associated with about $11.35 billion lower fitted monthly sales (95% CI: $3.64 to $19.06 billion lower). This is an association in the observed period, not the expected effect of changing confidence.
+
+![Figure 3. The relationship after subtracting each variable's fitted linear time trend.](results/adjusted_relationship.png){height=2.8in}
+
+The negative slope remains after removing the trend from both variables. The intercept refers to zero sentiment in January 2016, outside the observed sentiment range, so it has limited practical interpretation.
+
+\newpage
+
+# Model checks
+
+| Measure | Result |
+|:---|---:|
+| Multiple regression R-squared | 0.948 |
+| Time-only model R-squared | 0.936 |
+| In-sample RMSE (billions of dollars) | 19.68 |
+| Residual autocorrelation (lag 1) | 0.786 |
+
+The model explains about 94.8% of the variation in the sales levels in this sample. A model with only time already explains 93.6%, so adding sentiment improves the fit by about 1.2 percentage points. The RMSE is about $19.68 billion and is an in-sample error measure, not a forecast accuracy estimate.
+
+![Figure 4. Residuals over time and their correlation at successive monthly lags.](results/diagnostics.png){height=3.2in}
+
+The residuals show bursts and extended stretches above or below zero. Lag-one autocorrelation is high, so ordinary independent-error standard errors would be questionable. Newey--West adjusts the uncertainty estimates but does not fix the simplified model or guarantee valid inference if trends are nonstationary.
+
+April 2020 is the largest absolute residual: actual sales were $372.38 billion versus fitted sales of $497.52 billion, a difference of -$125.14 billion. This is a real month affected by an extraordinary economic disruption, not a data-entry error.
+
+With 12 Newey--West lags instead of four, the sentiment estimate is unchanged, with a wider 95% interval of [-2.074, -0.196] billion dollars per point (p = 0.0183). The negative association therefore remains under this alternative setting, but is dependent on the model specification.
+
+\newpage
+
+# Findings and conclusion
+
+**Do stores tend to sell more when people feel more confident?** In these national monthly data, the answer is no for the levels of the two measures. The raw correlation was negative, and the sentiment coefficient remained negative when a linear time trend was included. My original expectation was not supported by this particular model and time period.
+
+However, the finding is not evidence that confidence reduces sales. Retail sales generally grew over time despite lower sentiment. A supplementary comparison of month-to-month changes gives a positive correlation of 0.299, illustrating how the answer can depend on whether we examine levels or short-term changes. This is an exploratory check, not a replacement model.
+
+For a marketer, the result suggests that consumer sentiment is not a reliable standalone measure of national nominal retail sales. It is better interpreted alongside economic conditions, prices, and other market information.
+
+## Limitations
+
+- **Inflation:** Sales are in current dollars, not inflation-adjusted sales volume. Changes can reflect both prices and quantities.
+- **Seasonality:** Sales are seasonally adjusted while sentiment is not; recurring seasonal patterns may remain.
+- **Time and economic shocks:** A linear trend cannot capture every structural change, including COVID-era disruptions, changes in prices, income, employment, or consumer behavior.
+- **Dependence:** Consecutive monthly observations are related. Robust standard errors address some model-error dependence but not all possible misspecification or nonstationarity.
+- **Scope and causality:** National aggregates cannot determine what a particular shopper, store, or campaign will do. Observational data cannot establish a causal effect.
+- **Publication and revision:** FRED delays the sentiment series by one month. The most recent sales observation is an advance estimate and may be revised.
+
+## Reproducibility
+
+The included R script implements the full audit, descriptive analysis, regression, Newey--West calculation and figures using base R. R and Quarto were unavailable in the preparation environment. Numerical results were independently computed from the frozen raw CSVs using Python/NumPy/SciPy; the supplied fallback PDF was rendered from the same report text and equivalent plots using ReportLab. Run the R script and render the Quarto file locally to verify the R-generated report before submission.
+
+## Data resources
+
+[1] Surveys of Consumers, University of Michigan. *University of Michigan: Consumer Sentiment* © [UMCSENT]. FRED, Federal Reserve Bank of St. Louis. Accessed December 20, 2026. [Series](https://fred.stlouisfed.org/series/UMCSENT); [table data](https://fred.stlouisfed.org/data/UMCSENT).
+
+[2] U.S. Census Bureau. *Advance Retail Sales: Retail Trade* [RSXFS]. FRED, Federal Reserve Bank of St. Louis. Accessed December 20, 2026. [Series](https://fred.stlouisfed.org/series/RSXFS); [table data](https://fred.stlouisfed.org/data/RSXFS).
