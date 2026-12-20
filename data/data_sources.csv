@@ -1,0 +1,3 @@
+series_id,title,publisher,frequency,units,seasonal_adjustment,study_start,study_end,access_date,series_url,table_url,method
+UMCSENT,University of Michigan: Consumer Sentiment,University of Michigan Surveys of Consumers,Monthly,Index 1966 Q1=100,Not seasonally adjusted,2016-01-01,2026-11-01,2026-12-20,https://fred.stlouisfed.org/series/UMCSENT,https://fred.stlouisfed.org/data/UMCSENT,Extracted date and value from published FRED table; CSV endpoint returned 403
+RSXFS,Advance Retail Sales: Retail Trade,U.S. Census Bureau,Monthly,Millions of nominal US dollars,Seasonally adjusted,2016-01-01,2026-11-01,2026-12-20,https://fred.stlouisfed.org/series/RSXFS,https://fred.stlouisfed.org/data/RSXFS,Extracted date and value from published FRED table; CSV endpoint returned 403
